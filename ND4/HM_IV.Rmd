@@ -1,0 +1,788 @@
+---
+title: "HW IV – Differential gene expression and functional analysis"
+author: "Sofija Miškinytė"
+date: "2026-12-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Required libraries
+
+```{r, message=FALSE, warning=FALSE}
+library(tximport)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(pheatmap)
+library(ggplot2)
+library(DESeq2)
+library(clusterProfiler)
+library(enrichplot)
+library(msigdbr)
+```
+
+# 1. Data integration and exploratory analysis
+
+## 1.1 Data import and inspection
+
+```{r}
+provided_counts <- read.delim("DEG_data_lung_V1.tsv")
+feature_counts <- read.delim("featureCounts_results_fixed.tsv")
+tx2gene <- read.delim("tx2gene.tsv")
+dim(provided_counts)
+dim(feature_counts)
+dim(tx2gene)
+colSums(is.na(feature_counts))
+colSums(feature_counts[, -1])
+```
+## 1.2 Kallisto data import (using tximport)
+
+```{r}
+samples <- c("SRR1039509", "SRR1039512",
+             "SRR1039514", "SRR1039516")
+
+files <- paste0(samples, "_abundance.tsv")
+names(files) <- samples
+
+txi.kallisto.tsv <- tximport(files,
+                            type = "kallisto",
+                            tx2gene = tx2gene,
+                            ignoreAfterBar = TRUE)
+
+head(txi.kallisto.tsv$counts)
+
+kallisto_counts <- txi.kallisto.tsv$counts
+dim(kallisto_counts)
+```
+## 1.3 Identification of common genes
+
+```{r}
+common_genes <- intersect(feature_counts$Geneid,
+                          rownames(kallisto_counts))
+
+length(common_genes)
+```
+## 1.4 Conversion of Ensembl IDs to Entrez IDs
+
+```{r}
+ensembl_ids <- sub("\\.[0-9]+$", "", common_genes)
+
+entrez_ids <- mapIds(org.Hs.eg.db,
+                     keys = unique(ensembl_ids),
+                     column = "ENTREZID",
+                     keytype = "ENSEMBL",
+                     multiVals = "asNA")
+
+sum(!is.na(entrez_ids))
+sum(is.na(entrez_ids))
+```
+
+## 1.5 Creation of a combined gene count matrix
+
+```{r}
+gene_mapping <- data.frame(
+  Ensembl = common_genes,
+  Entrez = unname(entrez_ids[ensembl_ids])
+)
+
+gene_mapping <- na.omit(gene_mapping)
+
+gene_mapping <- gene_mapping[
+  !duplicated(gene_mapping$Entrez) &
+  !duplicated(gene_mapping$Entrez, fromLast = TRUE), ]
+
+gene_mapping <- gene_mapping[
+  gene_mapping$Entrez %in% provided_counts$GeneID, ]
+
+dim(gene_mapping)
+
+provided_mat <- as.matrix(provided_counts[
+  match(gene_mapping$Entrez, provided_counts$GeneID), -1])
+
+rownames(provided_mat) <- gene_mapping$Entrez
+
+feature_mat <- as.matrix(feature_counts[
+  match(gene_mapping$Ensembl, feature_counts$Geneid), -1])
+
+rownames(feature_mat) <- gene_mapping$Entrez
+
+kallisto_mat <- kallisto_counts[gene_mapping$Ensembl, ]
+
+rownames(kallisto_mat) <- gene_mapping$Entrez
+
+identical(rownames(provided_mat), rownames(feature_mat))
+identical(rownames(provided_mat), rownames(kallisto_mat))
+
+colnames(provided_mat) <- paste0("Provided_", colnames(provided_mat))
+colnames(feature_mat) <- paste0("FC_", colnames(feature_mat))
+colnames(kallisto_mat) <- paste0("Kallisto_", colnames(kallisto_mat))
+
+combined_counts <- cbind(provided_mat,
+                         feature_mat,
+                         kallisto_mat)
+
+dim(combined_counts)
+sum(is.na(combined_counts))
+sum(combined_counts < 0)
+
+```
+
+## 1.6 Comparison of quantification methods
+
+### 1.6.1 Library sizes
+
+```{r}
+library_sizes <- colSums(combined_counts)
+```
+
+```{r fig.width=12, fig.height=6}
+colors <- rep(c("skyblue", "seagreen", "orange"),
+              times = c(16, 4, 4))
+
+sample_labels <- sub("^(Provided_|FC_|Kallisto_)", "",
+                     colnames(combined_counts))
+
+par(mar = c(8, 5, 4, 2))
+
+barplot(library_sizes / 1e6,
+        main = "Library sizes across quantification methods",
+        ylab = "Total counts (millions)",
+        names.arg = sample_labels,
+        las = 2,
+        cex.names = 0.8,
+        ylim = c(0, 50),
+        col = colors)
+
+legend("topright",
+       legend = c("Provided", "featureCounts", "Kallisto"),
+       fill = c("skyblue", "seagreen", "orange"),
+       bty = "n")
+```
+For the same biological samples, the provided data had the highest total counts, followed by Kallisto and featureCounts. These differences may be explained by how each method assigns reads to genes. Only genes shared between the three datasets were compared.
+
+### 1.6.2 Number of detected genes
+
+```{r}
+expressed_genes <- colSums(combined_counts > 0)
+```
+
+```{r fig.width=12, fig.height=6}
+par(mar = c(8, 5, 4, 2))
+
+barplot(expressed_genes,
+        main = "Number of detected genes",
+        ylab = "Number of genes",
+        names.arg = sample_labels,
+        las = 2,
+        cex.names = 0.8,
+        ylim = c(0, 25000),
+        col = colors)
+
+legend("topright",
+       legend = c("Provided", "featureCounts", "Kallisto"),
+       fill = c("skyblue", "seagreen", "orange"),
+       bty = "n")
+```
+Kallisto detected more genes than featureCounts and showed similar or slightly higher numbers compared to the provided data. These differences may be related to how each method estimates the expression of genes with low expression levels.
+
+## 1.7 Sample metadata
+
+```{r}
+sample_info <- data.frame(
+  GSM = paste0("GSM", 1275862:1275877),
+  Patient = rep(c("N61311", "N052611",
+                  "N080611", "N061011"), each = 4),
+  Treatment = rep(c("Untreated", "Dex",
+                    "Alb", "Alb_Dex"), times = 4)
+)
+
+nd3_gsm <- c("GSM1275863", "GSM1275866",
+             "GSM1275868", "GSM1275870")
+
+metadata <- data.frame(
+  Sample = colnames(combined_counts),
+  GSM = c(sample_info$GSM, nd3_gsm, nd3_gsm),
+  Method = rep(c("Provided", "featureCounts", "Kallisto"),
+               times = c(16, 4, 4))
+)
+
+metadata$Patient <- sample_info$Patient[
+  match(metadata$GSM, sample_info$GSM)]
+
+metadata$Treatment <- sample_info$Treatment[
+  match(metadata$GSM, sample_info$GSM)]
+
+rownames(metadata) <- metadata$Sample
+
+metadata
+
+write.table(metadata, "sample_metadata.tsv",
+            sep = "\t", row.names = FALSE,
+            quote = FALSE)
+```
+
+## 1.8 Data normalization and filtering
+
+```{r}
+cpm_counts <- sweep(combined_counts, 2,
+                    colSums(combined_counts), "/") * 1e6
+
+log_cpm <- log2(cpm_counts + 1)
+
+identical(colnames(log_cpm), rownames(metadata))
+
+keep <- rowSums(cpm_counts >= 1) >= 4
+
+log_cpm_filtered <- log_cpm[keep, ]
+
+dim(log_cpm_filtered)
+
+```
+Gene counts were normalized using CPM and log2 transformation. Genes with CPM ≥ 1 in at least four expression profiles were retained to reduce noise from lowly expressed genes.
+
+## 1.9 Sample-to-sample correlation
+
+```{r}
+cor_matrix <- cor(log_cpm_filtered,
+                  method = "pearson")
+```
+
+```{r fig.width=12, fig.height=10}
+
+
+annotation <- metadata[, c("Method", "Patient", "Treatment")]
+
+pheatmap(cor_matrix,
+         annotation_col = annotation,
+         annotation_row = annotation,
+         clustering_distance_rows = as.dist(1 - cor_matrix),
+         clustering_distance_cols = as.dist(1 - cor_matrix),
+         main = "Sample-to-sample correlation",
+         fontsize_row = 8,
+         fontsize_col = 8,
+         angle_col = 45,
+         border_color = NA)
+```
+The correlation heatmap shows that gene expression profiles across various samples are similar. However, samples analyzed using the same quantification method tend to cluster together. This indicates that the choice of quantification method influences gene expression results. Kallisto showed higher correlations with the provided data than featureCounts, suggesting that gene expression profiles obtained using Kallisto were more similar to the provided dataset.
+
+## 1.10 Principal component analysis (PCA)
+
+```{r}
+pca <- prcomp(t(log_cpm_filtered),
+              center = TRUE,
+              scale. = FALSE)
+
+percent_var <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+
+round(percent_var[1:2], 2)
+
+pca_data <- data.frame(
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  metadata
+)
+
+```
+
+```{r fig.width=12, fig.height=10}
+ggplot(pca_data,
+       aes(x = PC1, y = PC2,
+           color = Method, shape = Treatment)) +
+  geom_point(size = 4) +
+  labs(
+    title = "PCA by quantification method and treatment",
+    x = paste0("PC1 (", round(percent_var[1], 1), "%)"),
+    y = paste0("PC2 (", round(percent_var[2], 1), "%)")
+  ) +
+  theme_bw()
+```
+PC1 explains `r round(percent_var[1], 2)`% of the total variance, while PC2 explains `r round(percent_var[2], 2)`%. The samples mainly separate according to the quantification method. Some differences between treatment groups can also be observed, but they do not form completely separate clusters.
+
+```{r fig.width=12, fig.height=10}
+ggplot(pca_data,
+       aes(x = PC1, y = PC2,
+           color = Patient, shape = Method)) +
+  geom_point(size = 4) +
+  labs(
+    title = "PCA by patient and quantification method",
+    x = paste0("PC1 (", round(percent_var[1], 1), "%)"),
+    y = paste0("PC2 (", round(percent_var[2], 1), "%)")
+  ) +
+  theme_bw()
+```
+The second PCA plot shows that samples group more clearly by quantification method than by patient. This suggests that the quantification method has a stronger influence on sample clustering than differences between patients. No obvious outliers were observed in the first two principal components.
+
+Correlation and PCA results indicate that gene expression profiles are largely consistent, although systematic differences are observed between quantification methods. The clustering of samples according to the quantification method does not necessarily imply poor data quality; however, it highlights why it is important to use a consistent quantification method when comparing gene expression.
+
+# 2. Differential gene expression analysis
+
+## 2.1 Experimental design
+
+Does dexamethasone treatment affect gene expression compared to untreated cells?
+
+```{r}
+deg_metadata <- sample_info[
+  sample_info$Treatment %in% c("Untreated", "Dex"), ]
+
+rownames(deg_metadata) <- deg_metadata$GSM
+
+deg_metadata$Treatment <- factor(
+  deg_metadata$Treatment,
+  levels = c("Untreated", "Dex")
+)
+
+deg_metadata
+
+deg_counts <- as.matrix(provided_counts[, -1])
+
+rownames(deg_counts) <- provided_counts$GeneID
+
+deg_counts <- deg_counts[, rownames(deg_metadata)]
+
+dim(deg_counts)
+
+identical(colnames(deg_counts), rownames(deg_metadata))
+```
+
+## 2.2 Differential expression analysis using DESeq2
+
+```{r}
+
+dds <- DESeqDataSetFromMatrix(
+  countData = deg_counts,
+  colData = deg_metadata,
+  design = ~ Treatment
+)
+
+smallestGroupSize <- 4
+
+keep <- rowSums(counts(dds) >= 10) >= smallestGroupSize
+
+dds <- dds[keep, ]
+
+dim(dds)
+
+dds <- DESeq(dds)
+
+res <- results(dds,
+               contrast = c("Treatment", "Dex", "Untreated"),
+               alpha = 0.05)
+
+```
+Genes with at least 10 counts in at least four samples were retained. Differential gene expression was analyzed using DESeq2 by comparing dexamethasone-treated and untreated samples without accounting for patient differences.
+
+## 2.3 Identification of differentially expressed genes
+
+```{r}
+res_df <- as.data.frame(res)
+
+upregulated <- subset(res_df,
+                      padj < 0.05 & log2FoldChange >= 1)
+
+downregulated <- subset(res_df,
+                        padj < 0.05 & log2FoldChange <= -1)
+
+nrow(upregulated)
+nrow(downregulated)
+
+nrow(upregulated) + nrow(downregulated)
+```
+Genes were considered differentially expressed when the adjusted p-value was below 0.05 and the absolute log2 fold change was at least 1, indicating at least a twofold change in gene expression. The adjusted p-value was used to control for multiple testing, while the log2 fold change threshold was used to identify genes with substantial expression changes.
+
+A total of `r nrow(upregulated)` upregulated genes and `r nrow(downregulated)` downregulated genes were identified.
+
+## 2.4 Distribution of log2 fold changes
+
+```{r}
+ggplot(res_df, aes(x = log2FoldChange)) +
+  geom_histogram(binwidth = 0.2,
+                 fill = "skyblue",
+                 color = "black") +
+  geom_vline(xintercept = c(-1, 1),
+             linetype = "dashed",
+             color = "red") +
+  labs(title = "Distribution of log2 fold changes",
+       x = "Log2 fold change",
+       y = "Number of genes") +
+  theme_bw()
+```
+The histogram shows that most genes have log2 fold changes close to zero, meaning that their expression changed only slightly. The red dashed lines indicate the selected log2 fold change thresholds of −1 and 1.
+
+## 2.5 Volcano plot
+
+```{r}
+res_df$Status <- "Does not meet DEG criteria"
+
+res_df$Status[is.na(res_df$padj)] <- "Not evaluated"
+
+res_df$Status[
+  !is.na(res_df$padj) &
+  res_df$padj < 0.05 &
+  res_df$log2FoldChange >= 1
+] <- "Upregulated"
+
+res_df$Status[
+  !is.na(res_df$padj) &
+  res_df$padj < 0.05 &
+  res_df$log2FoldChange <= -1
+] <- "Downregulated"
+
+table(res_df$Status)
+```
+
+```{r}
+volcano_data <- subset(res_df, !is.na(padj))
+
+ggplot(volcano_data,
+       aes(x = log2FoldChange,
+           y = -log10(pmax(padj, .Machine$double.xmin)),
+           color = Status)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  geom_vline(xintercept = c(-1, 1),
+             linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05),
+             linetype = "dashed") +
+  scale_color_manual(
+    values = c("Upregulated" = "red",
+               "Downregulated" = "blue",
+               "Does not meet DEG criteria" = "grey")
+  ) +
+  labs(title = "Differential gene expression: Dex vs Untreated",
+       x = "Log2 fold change",
+       y = "-log10 adjusted p-value") +
+  theme_bw()
+
+```
+The volcano plot shows changes in gene expression and their statistical significance. Red points represent upregulated genes, blue points represent downregulated genes, and grey points represent genes that do not meet the selected DEG criteria.
+
+## 2.6 Selection of biologically interesting genes
+
+```{r}
+res_df$GeneID <- rownames(res_df)
+
+res_df$Symbol <- mapIds(
+  org.Hs.eg.db,
+  keys = res_df$GeneID,
+  column = "SYMBOL",
+  keytype = "ENTREZID",
+  multiVals = "first"
+)
+
+interesting_genes <- subset(
+  res_df,
+  Symbol %in% c("CRISPLD2", "DUSP1", "KLF15",
+                "PER1", "TSC22D3")
+)
+
+interesting_genes[, c("GeneID", "Symbol",
+                      "log2FoldChange", "padj", "Status")]
+
+selected_genes <- subset(
+  interesting_genes,
+  Symbol %in% c("CRISPLD2", "DUSP1", "KLF15")
+)
+```
+The genes CRISPLD2, DUSP1, and KLF15 were selected based on their biological significance in the cellular response to glucocorticoids(Himes et al. (2014)(https://pmc.ncbi.nlm.nih.gov/articles/PMC4057123/). CRISPLD2 is involved in the regulation of the inflammatory response, DUSP1 regulates MAPK signaling pathways, and KLF15 encodes a transcription factor that responds to glucocorticoids. Differential gene expression analysis revealed that the expression of all three genes increased in a statistically significant manner following exposure to dexamethasone.
+
+## 2.7 Heatmap of selected genes
+
+```{r}
+top_up <- head(upregulated[order(upregulated$padj), ], 10)
+
+top_down <- head(downregulated[order(downregulated$padj), ], 10)
+
+heatmap_genes <- unique(c(
+  rownames(top_up),
+  rownames(top_down),
+  selected_genes$GeneID
+))
+
+vsd <- vst(dds, blind = FALSE)
+
+heatmap_data <- assay(vsd)[heatmap_genes, ]
+
+gene_labels <- res_df$Symbol[
+  match(rownames(heatmap_data), res_df$GeneID)]
+
+gene_labels[is.na(gene_labels)] <-
+  rownames(heatmap_data)[is.na(gene_labels)]
+```
+
+```{r fig.width=12, fig.height=10}
+pheatmap(heatmap_data,
+         scale = "row",
+         labels_row = gene_labels,
+         annotation_col = deg_metadata[, c("Treatment", "Patient")],
+         main = "Expression of selected genes",
+         fontsize_row = 9,
+         fontsize_col = 9,
+         border_color = NA)
+```
+The heatmap shows the 10 most statistically significant upregulated genes, the 10 most statistically significant downregulated genes and the three selected biologically interesting genes, with duplicates removed. Differences in gene expression can be observed between dexamethasone-treated and untreated samples. The colors represent relative expression levels for each gene.
+
+## 2.8 Expression of selected genes
+```{r}
+gene_box_data <- do.call(rbind, lapply(
+  selected_genes$GeneID,
+  function(id) {
+    d <- plotCounts(dds,
+                    gene = id,
+                    intgroup = "Treatment",
+                    returnData = TRUE,
+                    transform = FALSE)
+
+    d$Gene <- res_df$Symbol[
+      match(id, res_df$GeneID)]
+
+    d
+  }
+))
+
+ggplot(gene_box_data,
+       aes(x = Treatment, y = count,
+           fill = Treatment)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.1, size = 2.5) +
+  facet_wrap(~ Gene, scales = "free_y") +
+  labs(title = "Expression of selected genes",
+       y = "Normalized counts",
+       x = "Treatment") +
+  theme_bw()
+```
+The boxplots show that CRISPLD2, DUSP1 and KLF15 have higher expression levels in dexamethasone-treated samples than in untreated samples. Each point represents an individual sample.
+
+## 2.9 Export of DESeq2 results
+
+```{r}
+write.table(res_df,
+            "DESeq2_results.tsv",
+            sep = "\t",
+            row.names = FALSE,
+            quote = FALSE)
+```
+
+## 2.10 Limitations of the analysis
+
+The analysis included only four patients. Patient differences were not included in the statistical model. The selected significance and log2 fold change thresholds may influence the number of identified differentially expressed genes.
+
+# 3. Functional enrichment analysis
+
+## 3.1 Over-representation analysis (ORA)
+
+```{r}
+up_genes <- rownames(upregulated)
+
+down_genes <- rownames(downregulated)
+
+background_genes <- res_df$GeneID[!is.na(res_df$padj)]
+
+length(up_genes)
+length(down_genes)
+length(background_genes)
+
+ora_up <- enrichGO(
+  gene = up_genes,
+  universe = background_genes,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENTREZID",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 1,
+  readable = TRUE
+)
+
+ora_down <- enrichGO(
+  gene = down_genes,
+  universe = background_genes,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENTREZID",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 1,
+  readable = TRUE
+)
+
+nrow(as.data.frame(ora_up))
+nrow(as.data.frame(ora_down))
+```
+ORA was performed separately for upregulated and downregulated genes using GO Biological Process annotations. All genes with an available adjusted p-value were used as the background gene set. Statistical significance was assessed using the Benjamini–Hochberg correction with a threshold of 0.05.
+
+ORA identified `r nrow(as.data.frame(ora_up))` enriched biological processes for upregulated genes and `r nrow(as.data.frame(ora_down))` for downregulated genes.
+
+## 3.2 ORA visualization
+
+```{r}
+dotplot(ora_up, showCategory = 10) +
+  ggtitle("GO enrichment of upregulated genes")
+```
+Upregulated genes were mainly associated with hormone-related processes, extracellular matrix organization and cell migration.
+
+```{r}
+dotplot(ora_down, showCategory = 10) +
+  ggtitle("GO enrichment of downregulated genes")
+```
+Downregulated genes were associated with nervous system development, axon development and blood circulation.
+
+```{r}
+barplot(ora_up, showCategory = 10) +
+  ggtitle("GO enrichment of upregulated genes")
+
+```
+The barplot shows the number of upregulated genes associated with each enriched biological process.
+
+```{r}
+barplot(ora_down, showCategory = 10) +
+  ggtitle("GO enrichment of downregulated genes")
+```
+The barplot shows the number of downregulated genes associated with each enriched biological process.
+
+## 3.3 Export of ORA results
+
+```{r}
+write.table(as.data.frame(ora_up),
+            "ORA_upregulated.tsv",
+            sep = "\t", row.names = FALSE,
+            quote = FALSE)
+
+write.table(as.data.frame(ora_down),
+            "ORA_downregulated.tsv",
+            sep = "\t", row.names = FALSE,
+            quote = FALSE)
+```
+
+## 3.4 Gene set enrichment analysis (GSEA)
+
+```{r}
+
+hallmark <- msigdbr(species = "Homo sapiens",
+                    collection = "H")
+
+hallmark_genes <- unique(hallmark[, c("gs_name", "ncbi_gene")])
+
+length(unique(hallmark_genes$gs_name))
+
+rank_data <- subset(res_df,
+                    !is.na(pvalue) & is.finite(stat))
+
+gene_list <- rank_data$stat
+
+names(gene_list) <- rank_data$GeneID
+
+gene_list <- sort(gene_list, decreasing = TRUE)
+
+length(gene_list)
+
+set.seed(123)
+
+gsea <- GSEA(
+  geneList = gene_list,
+  TERM2GENE = hallmark_genes,
+  pAdjustMethod = "BH",
+  pvalueCutoff = 1,
+  seed = TRUE
+)
+
+gsea_results <- as.data.frame(gsea)
+
+gsea_significant <- subset(gsea_results,
+                           p.adjust < 0.05)
+
+nrow(gsea_significant)
+
+sum(gsea_significant$NES > 0)
+sum(gsea_significant$NES < 0)
+```
+
+```{r}
+gsea_significant[, c("ID", "setSize",
+                     "NES", "p.adjust")]
+```
+GSEA was performed using MSigDB Hallmark gene sets. Genes were ranked by the DESeq2 Wald statistic because it considers both the direction and statistical evidence of gene expression changes. Gene sets with an adjusted p-value below 0.05 were considered significant.
+GSEA identified `r nrow(gsea_significant)` significantly enriched gene sets: `r sum(gsea_significant$NES > 0)` positively enriched and `r sum(gsea_significant$NES < 0)` negatively enriched.
+
+## 3.5 GSEA visualization
+
+```{r}
+gsea_significant$Direction <- ifelse(
+  gsea_significant$NES > 0,
+  "Positive", "Negative"
+)
+
+gsea_significant$Pathway <- gsub(
+  "_", " ",
+  sub("^HALLMARK_", "", gsea_significant$ID)
+)
+
+ggplot(gsea_significant,
+       aes(x = NES,
+           y = reorder(Pathway, NES),
+           fill = Direction)) +
+  geom_col() +
+  geom_vline(xintercept = 0) +
+  scale_fill_manual(
+    values = c("Positive" = "red",
+               "Negative" = "steelblue")
+  ) +
+  labs(title = "GSEA of Hallmark gene sets",
+       x = "Normalized enrichment score (NES)",
+       y = "Hallmark gene set") +
+  theme_bw()
+```
+NES (Normalized Enrichment Score) indicates the direction and strength of gene set enrichment. Positive NES values are shown in red, while negative NES values are shown in blue. Positively enriched gene sets were associated with metabolism and inflammatory responses, while negatively enriched gene sets were associated with cell cycle regulation.
+
+```{r fig.width=12, fig.height=6}
+gseaplot2(
+  gsea,
+  geneSetID = "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+  title = "TNFA signaling via NFKB",
+  pvalue_table = TRUE
+)
+```
+TNFA signaling via NFKB showed positive enrichment, indicating changes in genes related to the regulation of inflammatory responses.
+
+```{r}
+gseaplot2(
+  gsea,
+  geneSetID = "HALLMARK_E2F_TARGETS",
+  title = "E2F targets",
+  pvalue_table = TRUE
+)
+```
+E2F targets showed negative enrichment, suggesting changes in the expression of genes involved in cell cycle regulation.
+
+```{r}
+selected_gsea <- subset(
+  gsea_significant,
+  ID %in% c(
+    "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+    "HALLMARK_E2F_TARGETS"
+  )
+)
+knitr::kable(
+  selected_gsea[, c("ID", "NES", "p.adjust")],
+  row.names = FALSE
+)
+```
+
+## 3.6 ORA and GSEA comparison
+
+ORA and GSEA identified both similar and different biological processes. Both methods identified hormone-related processes. ORA also identified processes related to cell migration and nervous system development, while GSEA identified pathways related to metabolism and cell cycle regulation. These differences may be explained by the different methods and gene sets used. ORA analyzes selected differentially expressed genes using GO Biological Process annotations, while GSEA analyzes a ranked list of genes using MSigDB Hallmark gene sets.
+
+## 3.7 Export of GSEA results
+
+```{r}
+write.table(gsea_results,
+            "GSEA_results.tsv",
+            sep = "\t",
+            row.names = FALSE,
+            quote = FALSE)
+```
+
+# 4. Session information
+```{r}
+sessionInfo()
+```
